@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0b0f14">
+<title>摄像头监控</title>
+<style>
+  :root{
+    --bg:#0b0f14; --card:#151c24; --line:#233040; --fg:#e8eef6; --muted:#8a9bb0;
+    --accent:#2f81f7; --ok:#2ea043; --warn:#d29922;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+       padding:12px 12px calc(24px + env(safe-area-inset-bottom));}
+  h1{font-size:17px;margin:0 0 10px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#555;flex:none}
+  .dot.live{background:var(--ok);box-shadow:0 0 8px var(--ok);animation:pulse 1.6s infinite}
+  @keyframes pulse{50%{opacity:.35}}
+  .muted{color:var(--muted);font-size:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .player{position:relative;background:#000;aspect-ratio:16/9}
+  .player video{width:100%;height:100%;display:block;object-fit:contain;background:#000}
+  .overlay{position:absolute;inset:auto 0 0 0;display:flex;gap:8px;padding:8px;
+           background:linear-gradient(transparent,rgba(0,0,0,.65))}
+  button{font:inherit;color:var(--fg);background:#1d2735;border:1px solid var(--line);
+         border-radius:9px;padding:8px 12px;min-height:38px}
+  button:active{background:#28374b}
+  button.on{background:var(--accent);border-color:var(--accent)}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .stat{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin:8px 2px}
+  .list{margin-top:16px}
+  .item{display:flex;align-items:center;gap:10px;padding:11px 4px;border-bottom:1px solid var(--line)}
+  .item:last-child{border-bottom:none}
+  .item .t{flex:1;min-width:0}
+  .item .t b{font-weight:500;display:block;font-size:14px}
+  .thumb{width:78px;height:44px;border-radius:8px;background:#000;flex:none;position:relative;
+         display:flex;align-items:center;justify-content:center;border:1px solid var(--line)}
+  .thumb::after{content:"";width:0;height:0;border-left:11px solid rgba(255,255,255,.85);
+                border-top:7px solid transparent;border-bottom:7px solid transparent;margin-left:3px}
+  .empty{padding:22px 6px;text-align:center;color:var(--muted);font-size:13px}
+  #playback{display:none;margin-top:14px}
+  #playback video{width:100%;max-height:56vh;background:#000;border-radius:12px;display:block}
+  .tip{color:var(--muted);font-size:12px;margin-top:10px;line-height:1.6}
+  code{background:#101823;padding:1px 5px;border-radius:5px;font-size:12px;word-break:break-all}
+</style>
+</head>
+<body>
+
+<h1><span class="dot" id="liveDot"></span>摄像头实时画面<span class="muted" id="liveHint">连接中…</span></h1>
+
+<div class="card">
+  <div class="player">
+    <video id="live" playsinline webkit-playsinline muted autoplay controls preload="auto"></video>
+    <div class="overlay">
+      <button id="btnReconnect">重新连接</button>
+      <button id="btnRecord">录像</button>
+      <button id="btnFull">全屏</button>
+    </div>
+  </div>
+</div>
+
+<div class="stat">
+  <span id="sEnc">编码: -</span>
+  <span id="sSize">分辨率: -</span>
+  <span id="sFps">帧率: -</span>
+  <span id="sBr">码率: -</span>
+</div>
+<div class="stat">
+  <span id="sMotion"><span class="dot" id="mDot"></span> 画面变化检测: -</span>
+  <span id="sBuffer">报警缓冲: -</span>
+  <span id="sAlerts">已报警: -</span>
+</div>
+
+<div id="playback">
+  <h1 style="margin-top:18px">录像回放 <span class="muted" id="pbName"></span></h1>
+  <video id="pbVideo" controls playsinline preload="metadata"></video>
+</div>
+
+<div class="list">
+  <h1 style="margin-bottom:4px">录像列表
+    <button id="btnRefresh" style="margin-left:auto;font-size:13px;padding:6px 10px;min-height:0">刷新</button>
+  </h1>
+  <div class="card" id="recList"><div class="empty">加载中…</div></div>
+</div>
+
+<div class="tip">
+  直播为 HLS，延迟约 2~4 秒；若画面卡住点“重新连接”。<br>
+  RTSP 地址（VLC/ffplay）：<code id="rtspUrl">-</code>
+</div>
+
+<script>
+(function () {
+  var live = document.getElementById('live');
+  var dot = document.getElementById('liveDot');
+  var hint = document.getElementById('liveHint');
+  var btnRecord = document.getElementById('btnRecord');
+  var hls = null;
+  var LIVE_URL = '/hls/live.m3u8';
+
+  // ---------- 直播：iOS 原生 HLS，其它浏览器用 hls.js ----------
+  function loadHlsJs(cb) {
+    if (window.Hls) { cb(true); return; }
+    var s = document.createElement('script');
+    s.src = '/js/hls.min.js';
+    s.onload = function () { cb(!!window.Hls); };
+    s.onerror = function () {
+      var c = document.createElement('script');
+      c.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
+      c.onload = function () { cb(!!window.Hls); };
+      c.onerror = function () { cb(false); };
+      document.head.appendChild(c);
+    };
+    document.head.appendChild(s);
+  }
+
+  function startLive() {
+    hint.textContent = '连接中…';
+    dot.className = 'dot';
+    if (hls) { hls.destroy(); hls = null; }
+    live.removeAttribute('src');
+    live.load();
+
+    if (live.canPlayType('application/vnd.apple.mpegurl')) {
+      live.src = LIVE_URL + '?t=' + Date.now();
+      live.play().then(function () { ok(); }).catch(function () { ok(); });
+      live.addEventListener('loadedmetadata', ok, { once: true });
+      return;
+    }
+    loadHlsJs(function (okJs) {
+      if (!okJs) { hint.textContent = '浏览器不支持 HLS'; return; }
+      hls = new Hls({ liveDurationInfinity: true, lowLatencyMode: false, maxBufferLength: 8, maxMaxBufferLength: 20, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 10 });
+      hls.loadSource(LIVE_URL + '?t=' + Date.now());
+      hls.attachMedia(live);
+      hls.on(Hls.Events.MANIFEST_PARSED, function () { live.play().catch(function () {}); ok(); });
+      hls.on(Hls.Events.ERROR, function (e, d) {
+        if (d && d.fatal) { hint.textContent = '重连中…'; setTimeout(startLive, 2000); }
+      });
+    });
+  }
+
+  function ok() { dot.className = 'dot live'; hint.textContent = '直播中'; }
+
+  document.getElementById('btnReconnect').onclick = startLive;
+  document.getElementById('btnFull').onclick = function () {
+    if (live.requestFullscreen) live.requestFullscreen();
+    else if (live.webkitEnterFullscreen) live.webkitEnterFullscreen();
+  };
+
+  // ---------- 状态 ----------
+  function pollStatus() {
+    fetch('/api/status').then(function (r) { return r.json(); }).then(function (s) {
+      if (s.size) document.getElementById('sSize').textContent = '分辨率: ' + s.size;
+      if (s.fps) document.getElementById('sFps').textContent = '帧率: ' + s.fps.toFixed(1);
+      if (typeof s.bitrate_kbps === 'number')
+        document.getElementById('sBr').textContent = '码率: ' + Math.round(s.bitrate_kbps) + ' kbps';
+      if (s.encoder) document.getElementById('sEnc').textContent = '编码: ' + s.encoder;
+      if (s.rtsp) document.getElementById('rtspUrl').textContent = s.rtsp;
+      btnRecord.className = s.recording ? 'on' : '';
+      btnRecord.textContent = s.recording ? '录像中' : '录像';
+
+      var m = s.motion;
+      if (m) {
+        var dot2 = document.getElementById('mDot');
+        var st = m.state || '正常';
+        if (m.recording) st = '报警录像中';
+        else if (m.active) st = '事件中';
+        dot2.className = 'dot' + (m.enabled ? ' live' : '');
+        var ratio = (typeof m.ratio_pct === 'number') ? m.ratio_pct.toFixed(1) : '-';
+        document.getElementById('sMotion').innerHTML =
+          '<span class="dot' + (m.enabled ? ' live' : '') + '" id="mDot"></span> 画面变化: ' + st +
+          '（' + ratio + '% 宏块，' + (m.blocks_changed||0) + '/' + (m.blocks_total||0) +
+          ' 块，阈值 ' + m.ratio_threshold + '%）';
+        document.getElementById('sBuffer').textContent = '报警缓冲: ' + m.buffer_sec + ' 秒';
+        document.getElementById('sAlerts').textContent = '已报警: ' + m.alerts + ' 次 / 已存 ' + m.saved + ' 段';
+      }
+    }).catch(function () {});
+  }
+
+  btnRecord.onclick = function () {
+    var on = !btnRecord.classList.contains('on');
+    fetch('/api/record?on=' + (on ? 1 : 0), { method: 'POST' })
+      .then(function (r) { return r.json(); })
+      .then(function () { pollStatus(); setTimeout(loadRecs, 1500); });
+  };
+
+  // ---------- 录像列表 ----------
+  var pb = document.getElementById('playback');
+  var pbVideo = document.getElementById('pbVideo');
+
+  function human(n) {
+    if (n > 1024 * 1024 * 1024) return (n / 1073741824).toFixed(2) + ' GB';
+    if (n > 1024 * 1024) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1024).toFixed(0) + ' KB';
+  }
+
+  function loadRecs() {
+    fetch('/api/recordings').then(function (r) { return r.json(); }).then(function (d) {
+      var box = document.getElementById('recList');
+      if (!d.items || !d.items.length) {
+        box.innerHTML = '<div class="empty">还没有录像。手动录像点上面“录像”；画面报警会自动保存 60 秒片段</div>';
+        return;
+      }
+      var html = '';
+      d.items.sort(function (a, b) { return a.name < b.name ? 1 : -1; });
+      d.items.forEach(function (it) {
+        html += '<div class="item" data-name="' + it.name + '">' +
+                '<div class="thumb"></div>' +
+                '<div class="t"><b>' + it.time + '</b>' +
+                '<span class="muted">' + human(it.size) + ' · ' + it.name + '</span></div>' +
+                '<button class="play" data-name="' + it.name + '">播放</button></div>';
+      });
+      box.innerHTML = html;
+      Array.prototype.forEach.call(box.querySelectorAll('.play'), function (b) {
+        b.onclick = function () { playRec(b.getAttribute('data-name')); };
+      });
+    }).catch(function () {
+      document.getElementById('recList').innerHTML = '<div class="empty">列表加载失败</div>';
+    });
+  }
+
+  function playRec(name) {
+    pb.style.display = 'block';
+    document.getElementById('pbName').textContent = name;
+    pbVideo.src = '/rec/' + encodeURIComponent(name);
+    pbVideo.play().catch(function () {});
+    pb.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  document.getElementById('btnRefresh').onclick = loadRecs;
+
+  startLive();
+  pollStatus();
+  loadRecs();
+  setInterval(pollStatus, 3000);
+  setInterval(loadRecs, 20000);
+})();
+</script>
+</body>
+</html>

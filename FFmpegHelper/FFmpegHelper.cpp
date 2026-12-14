@@ -1,4 +1,4 @@
-// FFmpegHelper.cpp : ¶¨Òå DLL µÄµ¼³öº¯Êı¡£
+ï»¿// FFmpegHelper.cpp : å®šä¹‰ DLL çš„å¯¼å‡ºå‡½æ•°ã€‚
 //
 #include "pch.h"
 
@@ -6,6 +6,8 @@
 #include <iostream>
 #include <thread>
 #include <chrono>
+#include <mutex>
+#include <string>
 
 #ifdef _WIN32
 #pragma comment(lib, "avcodec.lib")
@@ -37,9 +39,16 @@ FFmpegHelperCore::FFmpegHelperCore()
 
 	m_VideoH = -1;
 	m_VideoW = -1;
+	m_outW = 0;
+	m_outH = 0;
 	bStartDecodec = false;
 	bExitThread = false;
 	m_fFps = 25.0;
+
+	CallBackInterface = NULL;
+	YUVCallBackInterface = NULL;
+	m_optDict = NULL;
+	m_bDevice = false;
 
 	tDecodec = std::thread(&FFmpegHelperCore::DecdecThread, this);
 
@@ -47,7 +56,7 @@ FFmpegHelperCore::FFmpegHelperCore()
 
 FFmpegHelperCore::~FFmpegHelperCore()
 {
-	// Í¨Öª½âÂëÏß³ÌÍË³ö²¢µÈ´ıÆä½áÊøºó£¬ÔÙÍ³Ò»ÊÍ·Å×ÊÔ´
+	// é€šçŸ¥è§£ç çº¿ç¨‹é€€å‡ºå¹¶ç­‰å¾…å…¶ç»“æŸåï¼Œå†ç»Ÿä¸€é‡Šæ”¾èµ„æº
 	{
 		std::lock_guard<std::mutex> lock(condition_mutex);
 		bStartDecodec = false;
@@ -66,6 +75,7 @@ FFmpegHelperCore::~FFmpegHelperCore()
 	if (m_avSwsCtx) sws_freeContext(m_avSwsCtx);
 	if (m_avCodecCtx) avcodec_free_context(&m_avCodecCtx);
 	if (m_avFormatCtx) avformat_close_input(&m_avFormatCtx);
+	if (m_optDict) av_dict_free(&m_optDict);
 }
 
 bool FFmpegHelperCore::SetURLOrFileName(char * pUrl)
@@ -84,24 +94,75 @@ bool FFmpegHelperCore::SetURLOrFileName(char * pUrl)
 int FFmpegHelperCore::InitFFmpeg()
 {
 	avformat_network_init();
+
+	avdevice_register_all();
 	unsigned int version = avformat_version();
 
 	std::cout << "ffmpeg version : " << version << std::endl;
-    // ´ò¿ªÂëÁ÷Ç°Ö¸¶¨¸÷ÖÖ²ÎÊı
-	AVDictionary *optionsDict = nullptr;
-	av_dict_set(&optionsDict, "buffer_size", "1024000", 0);
-    //av_dict_set(&optionsDict, "rtsp_transport", "tcp", 0);
-	av_dict_set(&optionsDict, "rtsp_transport", "udp", 0);
-	//av_dict_set(&optionsDict, "timeout", "5000000", 0);// ÉèÖÃ³¬Ê±£¬·ñÔòÔÚavformat_open_input»áÒ»Ö±×èÈû
-	av_dict_set(&optionsDict, "stimeout", "3000000", 0);	// ×î¶à×èÈû3Ãë
+
+	// è¯†åˆ«ç¡¬ä»¶é‡‡é›†è®¾å¤‡ï¼š
+	//   Windows: "video=è®¾å¤‡å"ï¼ˆdshowï¼Œè®¾å¤‡åå¯ç”¨ ListDevice() æšä¸¾ï¼‰
+	//   Linux:   "/dev/videoN"ï¼ˆv4l2ï¼‰
+	const AVInputFormat* pInputFmt = nullptr;
+#ifdef _WIN32
+	bool bIsDevice = (strncmp(m_strURLorFileName, "video=", 6) == 0);
+	const char* fmtName = "dshow";
+#else
+	bool bIsDevice = (strncmp(m_strURLorFileName, "/dev/", 5) == 0);
+	const char* fmtName = "v4l2";
+#endif
+	if (bIsDevice)
+	{
+		// avdevice_register_all å·²åœ¨å‡½æ•°å¼€å¤´è°ƒç”¨
+		pInputFmt = av_find_input_format(fmtName);
+		if (pInputFmt == nullptr)
+		{
+			std::cout << "can't find input format: " << fmtName << std::endl;
+			return 6;
+		}
+		std::cout << "open capture device (" << fmtName << "): " << m_strURLorFileName << std::endl;
+	}
+	m_bDevice = bIsDevice;
+
+    // æ‰“å¼€ç æµå‰æŒ‡å®šå„ç§å‚æ•°ï¼šå…ˆæ”¾å…¥è°ƒç”¨æ–¹é€šè¿‡ AddInputOption è¿½åŠ çš„é€‰é¡¹ï¼Œå†è¡¥é»˜è®¤å€¼
+	AVDictionary *optionsDict = m_optDict;
+	m_optDict = nullptr;
+	// åªæœ‰ç½‘ç»œæºæ‰åŠ è¿™äº›å‚æ•°ï¼šç»™æœ¬åœ°æ–‡ä»¶åŠ  rtsp_transport/timeout ä¼šè®©
+	// avformat_open_input å› ä¸º"æœªè¯†åˆ«çš„é€‰é¡¹"ç›´æ¥å¤±è´¥ï¼ˆè¿”å› AVERROR_OPTION_NOT_FOUNDï¼‰
+	const std::string srcUrl(m_strURLorFileName);
+	const bool bIsNet = srcUrl.compare(0, 7, "rtsp://") == 0 || srcUrl.compare(0, 7, "rtmp://") == 0 ||
+		srcUrl.compare(0, 7, "http://") == 0 || srcUrl.compare(0, 8, "https://") == 0 ||
+		srcUrl.compare(0, 6, "udp://") == 0 || srcUrl.compare(0, 6, "tcp://") == 0;
+	if (bIsNet)
+	{
+		if (!av_dict_get(optionsDict, "buffer_size", NULL, 0))
+			av_dict_set(&optionsDict, "buffer_size", "1024000", 0);
+		if (srcUrl.compare(0, 7, "rtsp://") == 0 && !av_dict_get(optionsDict, "rtsp_transport", NULL, 0))
+			av_dict_set(&optionsDict, "rtsp_transport", "tcp", 0);
+		if (!av_dict_get(optionsDict, "timeout", NULL, 0))
+			av_dict_set(&optionsDict, "timeout", "5000000", 0);	// æœ€å¤šé˜»å¡5ç§’
+	}
 
 
 	m_avFormatCtx = avformat_alloc_context();
-	if (0 != avformat_open_input(&m_avFormatCtx, m_strURLorFileName,NULL, &optionsDict))
+	int nOpenRet = avformat_open_input(&m_avFormatCtx, m_strURLorFileName, pInputFmt, &optionsDict);
+	if (nOpenRet < 0)
 	{
-		std::cout << "Open input error! url:" << m_strURLorFileName << std::endl;
-		return 1;
+		// ä¸ªåˆ«å°è£…/åè®®ä¸è®¤æŸäº›é€‰é¡¹æ—¶ä¼šç›´æ¥å¤±è´¥ï¼Œè¿™é‡Œä¸¢æ‰é€‰é¡¹è£¸å¼€ä¸€æ¬¡
+		av_dict_free(&optionsDict);
+		optionsDict = nullptr;
+		m_avFormatCtx = avformat_alloc_context();
+		nOpenRet = avformat_open_input(&m_avFormatCtx, m_strURLorFileName, pInputFmt, &optionsDict);
+		if (nOpenRet < 0)
+		{
+			char errbuf[256] = { 0 };
+			av_strerror(nOpenRet, errbuf, sizeof(errbuf));
+			std::cout << "Open input error(" << nOpenRet << ": " << errbuf << ") url:" << m_strURLorFileName << std::endl;
+			av_dict_free(&optionsDict);
+			return 1;
+		}
 	}
+	av_dict_free(&optionsDict);
 	if(avformat_find_stream_info(m_avFormatCtx, NULL) < 0)
 	{
 		std::cout << "Find stream info error!" << std::endl;
@@ -132,7 +193,7 @@ int FFmpegHelperCore::InitFFmpeg()
 		m_fFps = av_q2d(st->r_frame_rate);
 	}
 
-	//Ñ°ÕÒÒ»¸öÆ¥Åäµ±Ç°ÊÓÆµÁ÷µÄ½âÂëÆ÷
+	//å¯»æ‰¾ä¸€ä¸ªåŒ¹é…å½“å‰è§†é¢‘æµçš„è§£ç å™¨
 	m_avCodecCtx = avcodec_alloc_context3(NULL);
 	avcodec_parameters_to_context(m_avCodecCtx, m_avFormatCtx->streams[m_nVideoIndex]->codecpar);
 	m_avCodec = avcodec_find_decoder(m_avCodecCtx->codec_id);
@@ -141,12 +202,14 @@ int FFmpegHelperCore::InitFFmpeg()
 		std::cout << "Codec not find.";
 		return 4;
 	}
-	//ÉèÖÃ¼ÓËÙ½âÂë
+	//è®¾ç½®åŠ é€Ÿè§£ç ï¼ˆlowres è‡ª FFmpeg 7 èµ·è¢«ç§»é™¤ï¼Œä»…åœ¨æ—§ç‰ˆæœ¬ä¿ç•™ï¼‰
+#if LIBAVCODEC_VERSION_MAJOR < 61
 	m_avCodecCtx->lowres = m_avCodec->max_lowres;
+#endif
 	m_avCodecCtx->flags2 |= AV_CODEC_FLAG2_FAST;
 
-	//´ò¿ª½âÂëÆ÷
-	if (avcodec_open2(m_avCodecCtx, m_avCodec, NULL) < 0)//ÎªÉ¶²»Éèoption
+	//æ‰“å¼€è§£ç å™¨
+	if (avcodec_open2(m_avCodecCtx, m_avCodec, NULL) < 0)//ä¸ºå•¥ä¸è®¾option
 	{
 		std::cout <<"Codec open failed.";
 		return 5;
@@ -155,7 +218,7 @@ int FFmpegHelperCore::InitFFmpeg()
     m_VideoH = m_avFormatCtx->streams[m_nVideoIndex]->codecpar->height;
     m_VideoW = m_avFormatCtx->streams[m_nVideoIndex]->codecpar->width;
 
-	// Ô¤·ÖÅäºÃÄÚ´æ£¨m_avFrameDecodecµÄ»º³åÓÉ½âÂëÆ÷×ÔĞĞ·ÖÅä£¬m_avFrameRGBµÄ»º³åÔÚ½âÂëÏß³ÌÖĞÍ¨¹ıav_image_alloc·ÖÅä£©
+	// é¢„åˆ†é…å¥½å†…å­˜ï¼ˆm_avFrameDecodecçš„ç¼“å†²ç”±è§£ç å™¨è‡ªè¡Œåˆ†é…ï¼Œm_avFrameRGBçš„ç¼“å†²åœ¨è§£ç çº¿ç¨‹ä¸­é€šè¿‡av_image_allocåˆ†é…ï¼‰
 	m_avPacket = av_packet_alloc();
 	m_avFrameDecodec = av_frame_alloc();
 	m_avFrameRGB = av_frame_alloc();
@@ -185,19 +248,26 @@ void FFmpegHelperCore::StartDecodec()
 void FFmpegHelperCore::DecdecThread()
 {
 	std::unique_lock<std::mutex> lk(condition_mutex);
-	// ÓÃÎ½´ÊµÈ´ı¡°¿ªÊ¼½âÂë¡±»ò¡°Ïß³ÌÍË³ö¡±Ö¸Áî£¬±ÜÃâ´í¹ınotify¶øÓÀ¾Ã×èÈû
+	// ç”¨è°“è¯ç­‰å¾…â€œå¼€å§‹è§£ç â€æˆ–â€œçº¿ç¨‹é€€å‡ºâ€æŒ‡ä»¤ï¼Œé¿å…é”™è¿‡notifyè€Œæ°¸ä¹…é˜»å¡
 	condition.wait(lk, [this] { return bStartDecodec || bExitThread; });
 	if (bExitThread || !bStartDecodec)
 	{
 		return;
 	}
 
-	// ½âÂëºóÍ³Ò»×ª³ÉRGB32½»¸øÉÏ²ãÏÔÊ¾
-	m_dstFormat = AV_PIX_FMT_RGB32;
+	// è§£ç åç»Ÿä¸€äº¤ç»™ä¸Šå±‚ï¼šè®¾ç½®äº†YUVå›è°ƒï¼ˆæ¨æµ/ç¼–ç åœºæ™¯ï¼‰å°±è½¬YUV420Pï¼Œå¦åˆ™æŒ‰åŸé€»è¾‘è½¬RGB32æ˜¾ç¤º
+	const bool bWantYUV = (YUVCallBackInterface != NULL);
+	// è¾“å‡ºå°ºå¯¸ï¼šSetOutputSize æŒ‡å®šäº†å°±ç”¨å®ƒï¼ˆç¼©å°åå†ç¼–ç ï¼ŒåŒç ç‡ä¸‹æ›´æ¸…æ™°ï¼‰ï¼Œå¦åˆ™ç­‰äºæºå°ºå¯¸
+	const int dstW = (m_outW > 0 && m_outH > 0) ? (m_outW & ~1) : m_VideoW;
+	const int dstH = (m_outW > 0 && m_outH > 0) ? (m_outH & ~1) : m_VideoH;
+	m_dstFormat = bWantYUV ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_RGB32;
 	m_avSwsCtx = sws_getContext(m_avCodecCtx->width, m_avCodecCtx->height, m_avCodecCtx->pix_fmt,
-		m_VideoW, m_VideoH, m_dstFormat,
-		SWS_FAST_BILINEAR, NULL, NULL, NULL);
-	av_image_alloc(m_avFrameRGB->data, m_avFrameRGB->linesize, m_avCodecCtx->width, m_avCodecCtx->height, m_dstFormat, 1);
+		dstW, dstH, m_dstFormat,
+		SWS_BILINEAR, NULL, NULL, NULL);
+	if (m_avSwsCtx != NULL)
+	{
+		av_image_alloc(m_avFrameRGB->data, m_avFrameRGB->linesize, dstW, dstH, m_dstFormat, 32);
+	}
 	lk.unlock();
 
 	if (m_avSwsCtx == NULL)
@@ -207,9 +277,9 @@ void FFmpegHelperCore::DecdecThread()
 		return;
 	}
 
-	// ²¥·ÅÊ±¼äÖá»ù×¼£ºµÚnÖ¡Ó¦ÔÚ tStart + (pts_n - pts_0) Ê±¿ÌËÍµ½»Øµ÷¡£
-	// Ö®Ç°½ö¿¿¹Ì¶¨ÑÓÊ±£¨Sleep(1)+¹Ì¶¨Ö¡¼ä¸ô£©¿ØÖÆ½Ú×à£¬WindowsÄ¬ÈÏ¶¨Ê±Æ÷¾«¶ÈÔ¼15.6ms£¬
-	// Êµ¼ÊÖ¡¼ä¸ôºö³¤ºö¶Ì£¬±íÏÖÎª»­Ãæ¡°Ò»¿¨Ò»¿¨¡±¡£
+	// æ’­æ”¾æ—¶é—´è½´åŸºå‡†ï¼šç¬¬nå¸§åº”åœ¨ tStart + (pts_n - pts_0) æ—¶åˆ»é€åˆ°å›è°ƒã€‚
+	// ä¹‹å‰ä»…é å›ºå®šå»¶æ—¶ï¼ˆSleep(1)+å›ºå®šå¸§é—´éš”ï¼‰æ§åˆ¶èŠ‚å¥ï¼ŒWindowsé»˜è®¤å®šæ—¶å™¨ç²¾åº¦çº¦15.6msï¼Œ
+	// å®é™…å¸§é—´éš”å¿½é•¿å¿½çŸ­ï¼Œè¡¨ç°ä¸ºç”»é¢â€œä¸€å¡ä¸€å¡â€ã€‚
 	double dStartPts = -1.0;
 	double dLastPts = -1.0;
 	std::chrono::steady_clock::time_point tStart = std::chrono::steady_clock::now();
@@ -220,11 +290,11 @@ void FFmpegHelperCore::DecdecThread()
 		int nRet = av_read_frame(m_avFormatCtx, m_avPacket);
 		if (nRet < 0)
 		{
-			// ¶ÁÈ¡Ê§°Ü»ò²¥·Å½áÊø£ºÇå¿Õ½âÂëÆ÷»º´æ²¢seek»Ø¿ªÍ·Ñ­»·²¥·Å£»Ö±²¥Á÷seekÊ§°ÜÔòÉÔµÈÖØÊÔ
+			// è¯»å–å¤±è´¥æˆ–æ’­æ”¾ç»“æŸï¼šæ¸…ç©ºè§£ç å™¨ç¼“å­˜å¹¶seekå›å¼€å¤´å¾ªç¯æ’­æ”¾ï¼›ç›´æ’­æµseekå¤±è´¥åˆ™ç¨ç­‰é‡è¯•
 			avcodec_flush_buffers(m_avCodecCtx);
 			if (av_seek_frame(m_avFormatCtx, m_nVideoIndex, 0, AVSEEK_FLAG_BACKWARD) >= 0)
 			{
-				// Ñ­»·²¥·Å£ºÖØÖÃÊ±¼äÖá»ù×¼£¬ÏÂÒ»Ö¡ÖØĞÂ¼ÆÊ±
+				// å¾ªç¯æ’­æ”¾ï¼šé‡ç½®æ—¶é—´è½´åŸºå‡†ï¼Œä¸‹ä¸€å¸§é‡æ–°è®¡æ—¶
 				dStartPts = -1.0;
 				tStart = std::chrono::steady_clock::now();
 			}
@@ -242,11 +312,11 @@ void FFmpegHelperCore::DecdecThread()
 		bool bDisplayed = false;
 		if (m_avPacket->stream_index == m_nVideoIndex)
 		{
-			// ½«AVPacketÖĞµÄÊı¾İ½âÂëÖÁm_avFrameDecodec
+			// å°†AVPacketä¸­çš„æ•°æ®è§£ç è‡³m_avFrameDecodec
 			if (avcodec_send_packet(m_avCodecCtx, m_avPacket) >= 0)
 			{
 				int nGotPicture = avcodec_receive_frame(m_avCodecCtx, m_avFrameDecodec);
-				// nGotPictureÎª0±íÊ¾³É¹¦ÄÃµ½Ò»Ö¡
+				// nGotPictureä¸º0è¡¨ç¤ºæˆåŠŸæ‹¿åˆ°ä¸€å¸§
 				if (0 == nGotPicture)
 				{
 					//std::cout << "[AVPacket]frame flags: " << m_avPacket->flags << " pts: " << m_avPacket->pts << " dts: " << m_avPacket->dts << std::endl;
@@ -254,8 +324,8 @@ void FFmpegHelperCore::DecdecThread()
 					sws_scale(m_avSwsCtx, (const uint8_t* const*)m_avFrameDecodec->data, m_avFrameDecodec->linesize, 0,
 						m_avCodecCtx->height, m_avFrameRGB->data, m_avFrameRGB->linesize);
 
-					// °´Ö¡PTSµ÷¶ÈÏÔÊ¾Ê±¿Ì£ºµÈµ½¡°ÆğÊ¼Ê±¿Ì + ¸ÃÖ¡Ïà¶ÔÊ×Ö¡µÄptsÆ«ÒÆ¡±ÔÙ»Øµ÷¡£
-					// ÒÑÂäºóÓÚÊ±¼äÖáÊ±²»µÈ´ı£¨¶ªÖ¡²ßÂÔ£©£¬±ÜÃâÑÓ³ÙÔ½»ıÔ½¶à¡£
+					// æŒ‰å¸§PTSè°ƒåº¦æ˜¾ç¤ºæ—¶åˆ»ï¼šç­‰åˆ°â€œèµ·å§‹æ—¶åˆ» + è¯¥å¸§ç›¸å¯¹é¦–å¸§çš„ptsåç§»â€å†å›è°ƒã€‚
+					// å·²è½åäºæ—¶é—´è½´æ—¶ä¸ç­‰å¾…ï¼ˆä¸¢å¸§ç­–ç•¥ï¼‰ï¼Œé¿å…å»¶è¿Ÿè¶Šç§¯è¶Šå¤šã€‚
 					double dPts = -1.0;
 					if (m_avFrameDecodec->pts != AV_NOPTS_VALUE && tb.num > 0)
 					{
@@ -263,13 +333,13 @@ void FFmpegHelperCore::DecdecThread()
 					}
 					if (dStartPts < 0.0 && dPts >= 0.0)
 					{
-						dStartPts = dPts;	// µÚÒ»Ö¡×÷ÎªÊ±¼äÖáÁãµã
+						dStartPts = dPts;	// ç¬¬ä¸€å¸§ä½œä¸ºæ—¶é—´è½´é›¶ç‚¹
 					}
-					if (dPts >= 0.0 && dStartPts >= 0.0)
+					if (!m_bDevice && dPts >= 0.0 && dStartPts >= 0.0)
 					{
 						auto tDue = tStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
 							std::chrono::duration<double>(dPts - dStartPts));
-						//ÏÈ´ÖË¯ÔÙÈÃ³öCPU×ÔĞı£¬¼æ¹ËCPUÕ¼ÓÃÓë¶¨Ê±¾«¶È
+						// å…ˆç²—ç¡å†è®©å‡ºCPUè‡ªæ—‹ï¼Œå…¼é¡¾CPUå ç”¨ä¸å®šæ—¶ç²¾åº¦
 						while (std::chrono::steady_clock::now() < tDue)
 						{
 							if (tDue - std::chrono::steady_clock::now() > std::chrono::milliseconds(2))
@@ -283,10 +353,20 @@ void FFmpegHelperCore::DecdecThread()
 						}
 					}
 
-					// µ÷ÓÃ»Øµ÷£¬°ÑRGB32Êı¾İ½»¸øÉÏ²ãÏÔÊ¾
-					if (CallBackInterface)
+					// å›è°ƒï¼šæ¨æµè·¯å¾„äº¤YUV420Pç»™ç¼–ç å™¨ï¼Œæ˜¾ç¤ºè·¯å¾„äº¤RGB32ç»™ä¸Šå±‚
+					if (bWantYUV && YUVCallBackInterface)
 					{
-						CallBackInterface->FFmpegGetRGBFrame((char*)m_avFrameRGB->data[0], m_VideoH, m_VideoW);
+						double dPtsSec = (dPts >= 0.0 && dStartPts >= 0.0) ? (dPts - dStartPts) : -1.0;
+						YUVCallBackInterface->FFmpegGetYUVFrame(
+							(const char*)m_avFrameRGB->data[0],
+							(const char*)m_avFrameRGB->data[1],
+							(const char*)m_avFrameRGB->data[2],
+							m_avFrameRGB->linesize[0], m_avFrameRGB->linesize[1], m_avFrameRGB->linesize[2],
+							dstW, dstH, dPtsSec);
+					}
+					else if (CallBackInterface)
+					{
+						CallBackInterface->FFmpegGetRGBFrame((char*)m_avFrameRGB->data[0], dstH, dstW);
 					}
 					bDisplayed = true;
 				}
@@ -295,7 +375,7 @@ void FFmpegHelperCore::DecdecThread()
 		av_packet_unref(m_avPacket);
 		if (!bDisplayed)
 		{
-			// ·ÇÊÓÆµÏÔÊ¾Ö¡£¨ÒôÆµ°ü/½âÂëÊ§°ÜµÈ£©ÉÔÎ¢ÈÃ³öCPU£¬½Ú×àÓÉPTSµ÷¶È¿ØÖÆ
+			// éè§†é¢‘æ˜¾ç¤ºå¸§ï¼ˆéŸ³é¢‘åŒ…/è§£ç å¤±è´¥ç­‰ï¼‰ç¨å¾®è®©å‡ºCPUï¼ŒèŠ‚å¥ç”±PTSè°ƒåº¦æ§åˆ¶
 #ifdef _WIN32
 			Sleep(1);
 #else
@@ -314,6 +394,19 @@ double FFmpegHelperCore::GetFrameRate()
 	return m_fFps;
 }
 
+void FFmpegHelperCore::ListDevice()
+{
+	avdevice_register_all();
+
+	AVFormatContext* pFormatCtx = avformat_alloc_context();
+	AVDictionary* options = NULL;
+	av_dict_set(&options, "list_devices", "true", 0);
+	const AVInputFormat* iformat = av_find_input_format("dshow");
+	printf("Device Info=============\n");
+	avformat_open_input(&pFormatCtx, "video=dummy", iformat, &options);
+	printf("========================\n");
+}
+
 void FFmpegInterface::FFmpegGetDecodecFrame(char * pData, int nHeight, int nWidth)
 {
 	char* p = pData;
@@ -322,6 +415,38 @@ void FFmpegInterface::FFmpegGetDecodecFrame(char * pData, int nHeight, int nWidt
 void FFmpegInterface::FFmpegGetRGBFrame(char * pData, int nHeight, int nWidth)
 {
 	return;
+}
+
+void FFmpegHelperCore::AddInputOption(const char* key, const char* value)
+{
+	if (key == NULL || value == NULL) return;
+	av_dict_set(&m_optDict, key, value, 0);
+}
+
+void FFmpegHelperCore::SetYUVCallBack(FFmpegYUVInterface* p)
+{
+	YUVCallBackInterface = p;
+}
+
+int FFmpegHelperCore::GetVideoWidth()
+{
+	return m_VideoW;
+}
+
+int FFmpegHelperCore::GetVideoHeight()
+{
+	return m_VideoH;
+}
+
+bool FFmpegHelperCore::IsDeviceSource()
+{
+	return m_bDevice;
+}
+
+void FFmpegHelperCore::SetOutputSize(int nWidth, int nHeight)
+{
+	m_outW = nWidth;
+	m_outH = nHeight;
 }
 
 FFMPEGHELPER_API FFmpegHelper * CreateFFmpegHelper()

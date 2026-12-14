@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>15.0</VCProjectVersion>
+    <ProjectGuid>{A2C4E6F8-1B3D-4E5F-9A7B-6C8D0E2F4A1C}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>MediaServer</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <!-- 关掉 vcpkg 集成，避免它把旧版 ffmpeg 的头/库带进来（详见 FFmpegHelper.vcxproj 注释） -->
+    <VcpkgEnabled>false</VcpkgEnabled>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <LinkIncremental>true</LinkIncremental>
+    <OutDir>$(SolutionDir)$(Configuration)\</OutDir>
+    <IntDir>$(Configuration)\</IntDir>
+    <TargetName>MediaServer</TargetName>
+  </PropertyGroup>
+
+  <!-- 第三方库路径：live555 用 Debug 版静态库，所以本工程也只做 Debug|x64 -->
+  <PropertyGroup Label="ThirdParty">
+    <Live555Root>$(SolutionDir)..\Live555\live</Live555Root>
+    <Live555LibDir>$(SolutionDir)..\Live555\live555_test\x64\Debug\lib</Live555LibDir>
+    <FFmpegRoot Condition="'$(FFmpegRoot)'==''">$(MSBuildThisFileDirectory)..\..\ffmpeg-n9.1-latest-win64-gpl-shared-9.1</FFmpegRoot>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>Disabled</Optimization>
+      <SDLCheck>false</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;NO_OPENSSL;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>false</ConformanceMode>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(SolutionDir)FFmpegHelper;$(FFmpegRoot)\include;$(Live555Root)\UsageEnvironment\include;$(Live555Root)\groupsock\include;$(Live555Root)\liveMedia\include;$(Live555Root)\BasicUsageEnvironment\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <EnableUAC>false</EnableUAC>
+      <AdditionalDependencies>FFMPEGHELPER.lib;avcodec.lib;avformat.lib;avutil.lib;avdevice.lib;swscale.lib;swresample.lib;liveMedia.lib;groupsock.lib;UsageEnvironment.lib;BasicUsageEnvironment.lib;Ws2_32.lib;strmiids.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(OutDir);$(FFmpegRoot)\lib;$(Live555LibDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+    <PostBuildEvent>
+      <Command>xcopy /E /Y /I "$(ProjectDir)www" "$(OutDir)www" &gt;nul
+xcopy /Y /I "$(FFmpegRoot)\bin\*.dll" "$(OutDir)" &gt;nul
+xcopy /Y /I "$(FFmpegRoot)\bin\ffmpeg.exe" "$(OutDir)" &gt;nul
+xcopy /Y /I "$(ProjectDir)feishu_alert.py" "$(OutDir)" &gt;nul
+if not exist "$(OutDir)rec" mkdir "$(OutDir)rec"
+if not exist "$(OutDir)rec\.tmp" mkdir "$(OutDir)rec\.tmp"
+if not exist "$(OutDir)www\hls" mkdir "$(OutDir)www\hls"</Command>
+      <Message>拷贝网页与录像目录</Message>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ClInclude Include="H264Util.h" />
+    <ClInclude Include="HttpServer.h" />
+    <ClInclude Include="LiveHub.h" />
+    <ClInclude Include="RtspServerHost.h" />
+    <ClInclude Include="StreamOutputs.h" />
+    <ClInclude Include="VideoEncoder.h" />
+    <ClInclude Include="MotionDetector.h" />
+    <ClInclude Include="GridMotionDetector.h" />
+    <ClInclude Include="EventRecorder.h" />
+    <ClInclude Include="FeishuAlerter.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="HttpServer.cpp" />
+    <ClCompile Include="LiveHub.cpp" />
+    <ClCompile Include="RtspServerHost.cpp" />
+    <ClCompile Include="StreamOutputs.cpp" />
+    <ClCompile Include="VideoEncoder.cpp" />
+    <ClCompile Include="MotionDetector.cpp" />
+    <ClCompile Include="GridMotionDetector.cpp" />
+    <ClCompile Include="EventRecorder.cpp" />
+    <ClCompile Include="FeishuAlerter.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="www\index.html" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\FFmpegHelper\FFmpegHelper.vcxproj">
+      <Project>{C8B67E17-71CE-4225-A054-6357A60C56D7}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>
